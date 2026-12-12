@@ -1,0 +1,25 @@
+name: Build Qubix APK
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'URL server Qubix (contoh https://qubix.onrender.com)'
+        required: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.7 }
+      - name: Build APK
+        run: gradle -p android assembleDebug -PSERVER_URL="${{ github.event.inputs.server_url || vars.SERVER_URL || 'https://example.com' }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Qubix-APK
+          path: android/app/build/outputs/apk/debug/*.apk
