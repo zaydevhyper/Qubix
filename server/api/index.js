@@ -26,6 +26,8 @@ async function init() {
   await q(`create table if not exists themes(id serial primary key, name text, json text, owner int, created_at timestamptz default now())`);
   await q(`create table if not exists i18n(k text primary key, json text)`);
   await q(`create table if not exists updates(id bigserial primary key, bot_id int, payload text)`);
+  await q(`alter table messages add column if not exists extra text`);
+  await q(`create table if not exists stickers(id serial primary key, owner_id int, name text default '', media text, kind text, audio text, created_at timestamptz default now())`);
 }
 
 // ---------- auth ----------
@@ -175,7 +177,7 @@ async function deliver(chat, m, senderId) {
   }
 }
 async function insertMessage(chat, sender, b) {
-  const [m] = await q("insert into messages(chat_id,sender_id,text,media,mtype,reply_to) values($1,$2,$3,$4,$5,$6) returning *", [chat, sender, String(b.text || "").slice(0, 4000), b.media || null, b.mtype || null, b.reply_to || null]);
+  const [m] = await q("insert into messages(chat_id,sender_id,text,media,mtype,reply_to,extra) values($1,$2,$3,$4,$5,$6,$7) returning *", [chat, sender, String(b.text || "").slice(0, 4000), b.media || null, b.mtype || null, b.reply_to || null, b.extra ? String(b.extra).slice(0, 500) : null]);
   const [su] = await q("select name from users where id=$1", [sender]);
   m.sender_name = su.name;
   await deliver(chat, m, sender);
@@ -201,7 +203,44 @@ app.post("/api/block", auth, wrap(async (req, res) => {
   else await q("delete from blocks where user_id=$1 and blocked_id=$2", [req.uid, id]);
   res.json({ ok: true });
 }));
-app.get("/api/blocks", auth, wrap(async (req, res) => res.json((await q("select blocked_id from blocks where user_id=$1", [req.uid])).map((r) => r.blocked_id))));
+app.get("/api/blocks", auth, wrap(async (req, res) => res.json(await q("select u.id,u.name,u.username,u.photo from blocks b join users u on u.id=b.blocked_id where b.user_id=$1", [req.uid]))));
+
+
+// ---------- hapus pesan ----------
+app.delete("/api/messages/:id", auth, wrap(async (req, res) => {
+  await q("delete from messages where id=$1 and sender_id=$2", [req.params.id, req.uid]);
+  res.json({ ok: true });
+}));
+
+// ---------- sticker (gambar atau video, boleh bersuara) ----------
+app.get("/api/stickers", auth, wrap(async (req, res) => {
+  res.json(await q("select s.id,s.name,s.media,s.kind,s.audio,s.owner_id,u.name as owner from stickers s join users u on u.id=s.owner_id order by s.id desc limit 120"));
+}));
+app.post("/api/stickers", auth, wrap(async (req, res) => {
+  const b = req.body || {};
+  if (!b.media || !["image", "video"].includes(b.kind)) return res.status(400).json({ error: "Sticker tidak valid" });
+  await q("insert into stickers(owner_id,name,media,kind,audio) values($1,$2,$3,$4,$5)", [req.uid, String(b.name || "").slice(0, 30), b.media, b.kind, b.audio || null]);
+  res.json({ ok: true });
+}));
+app.delete("/api/stickers/:id", auth, wrap(async (req, res) => {
+  await q("delete from stickers where id=$1 and owner_id=$2", [req.params.id, req.uid]);
+  res.json({ ok: true });
+}));
+
+// ---------- upload file besar (sampai 50 MB) lewat Supabase Storage, opsional ----------
+app.post("/api/upload-url", auth, wrap(async (req, res) => {
+  const url = process.env.SUPABASE_URL, key = process.env.SUPABASE_KEY, bucket = process.env.SUPABASE_BUCKET || "media";
+  if (!url || !key) return res.json({ mode: "none" });
+  const ext = String((req.body || {}).ext || "bin").replace(/[^a-z0-9]/gi, "").slice(0, 5) || "bin";
+  const path = `${req.uid}/${Date.now()}-${crypto.randomBytes(4).toString("hex")}.${ext}`;
+  const r = await fetch(`${url}/storage/v1/object/upload/sign/${bucket}/${path}`, {
+    method: "POST", headers: { Authorization: "Bearer " + key, apikey: key, "Content-Type": "application/json" }, body: "{}",
+  });
+  const j = await r.json().catch(() => ({}));
+  const token = j.token || (j.url ? new URL(j.url, "http://x").searchParams.get("token") : null);
+  if (!r.ok || !token) return res.status(502).json({ error: "Supabase: " + (j.message || j.error || r.status) });
+  res.json({ mode: "supa", upload_url: `${url}/storage/v1/object/upload/sign/${bucket}/${path}?token=${token}`, public_url: `${url}/storage/v1/object/public/${bucket}/${path}` });
+}));
 
 // ---------- story ----------
 app.post("/api/stories", auth, wrap(async (req, res) => {
