@@ -4,7 +4,7 @@ const { Pool } = require("pg");
 
 const SECRET = process.env.SECRET || "ganti-rahasia-ini";
 const DB = process.env.DATABASE_URL;
-const pool = new Pool({ connectionString: DB, ssl: DB && !/localhost|127\.0\.0\.1/.test(DB) ? { rejectUnauthorized: false } : false });
+const pool = new Pool({ max: 3, connectionString: DB, ssl: DB && !/localhost|127\.0\.0\.1/.test(DB) ? { rejectUnauthorized: false } : false });
 const q = (s, p) => pool.query(s, p).then((r) => r.rows);
 const app = express();
 let ready; const initOnce = () => ready || (ready = init());
@@ -27,6 +27,9 @@ async function init() {
   await q(`create table if not exists i18n(k text primary key, json text)`);
   await q(`create table if not exists updates(id bigserial primary key, bot_id int, payload text)`);
   await q(`alter table messages add column if not exists extra text`);
+  await q(`alter table users add column if not exists cmds text`);
+  await q(`create index if not exists messages_chat_id on messages(chat_id,id)`);
+  await q(`create index if not exists members_user on members(user_id)`);
   await q(`create table if not exists stickers(id serial primary key, owner_id int, name text default '', media text, kind text, audio text, created_at timestamptz default now())`);
 }
 
@@ -121,12 +124,17 @@ async function chatView(c, me) {
   return o;
 }
 app.get("/api/chats", auth, wrap(async (req, res) => {
-  const rows = await q(`select c.*, (select row_to_json(m) from (select id,sender_id,text,mtype,created_at from messages where chat_id=c.id order by id desc limit 1) m) as last,
-    (select count(*) from messages x where x.chat_id=c.id and x.sender_id<>$1 and x.id>coalesce((select rd from receipts r where r.chat_id=c.id and r.user_id=$1),0)) as unread
+  const rows = await q(`select c.*,
+    (select row_to_json(m) from (select id,sender_id,text,mtype,created_at from messages where chat_id=c.id order by id desc limit 1) m) as last,
+    (select count(*) from messages x where x.chat_id=c.id and x.sender_id<>$1 and x.id>coalesce((select rd from receipts r where r.chat_id=c.id and r.user_id=$1),0)) as unread,
+    (select row_to_json(p) from (select u.id,u.username,u.name,u.photo,u.bio,u.is_bot,u.last_seen from members m2 join users u on u.id=m2.user_id where m2.chat_id=c.id and m2.user_id<>$1 limit 1) p) as peer
     from chats c join members mb on mb.chat_id=c.id where mb.user_id=$1`, [req.uid]);
-  const out = [];
-  for (const c of rows) out.push({ ...(await chatView(c, req.uid)), last: c.last, unread: Number(c.unread) });
-  out.sort((a, b) => (b.last ? new Date(b.last.created_at) : 0) - (a.last ? new Date(a.last.created_at) : 0));
+  const out = rows.map((c) => {
+    const o = { id: c.id, type: c.type, title: c.title, username: c.username, photo: c.photo, owner_id: c.owner_id, last: c.last, unread: Number(c.unread) };
+    if (c.type === "private" && c.peer) { o.peer = { ...c.peer, online: isOnline(c.peer.last_seen) }; o.title = c.peer.name; o.photo = c.peer.photo; }
+    return o;
+  });
+  out.sort((x, y) => (y.last ? new Date(y.last.created_at) : 0) - (x.last ? new Date(x.last.created_at) : 0));
   res.json(out);
 }));
 app.post("/api/chats/private", auth, wrap(async (req, res) => {
@@ -166,27 +174,40 @@ app.get("/api/messages", auth, wrap(async (req, res) => {
 }));
 
 async function deliver(chat, m, senderId) {
-  const [c] = await q("select * from chats where id=$1", [chat]);
-  const mem = await q("select u.id,u.is_bot from members mb join users u on u.id=mb.user_id where mb.chat_id=$1 and mb.user_id<>$2", [chat, senderId]);
+  const mem = await q(`select u.id,u.is_bot,u.name,u.username,u.cmds, c.type as ctype,
+    exists(select 1 from blocks b where b.user_id=u.id and b.blocked_id=$2) as blocked
+    from members mb join users u on u.id=mb.user_id join chats c on c.id=mb.chat_id where mb.chat_id=$1 and mb.user_id<>$2`, [chat, senderId]);
   for (const t of mem) {
-    const [bl] = await q("select 1 from blocks where user_id=$1 and blocked_id=$2", [t.id, senderId]);
-    if (bl || !t.is_bot) continue; // pengguna biasa: "terkirim" saat aplikasinya aktif (poll)
+    if (t.blocked || !t.is_bot) continue; // pengguna biasa: "terkirim" saat aplikasinya aktif (poll)
     const [s] = await q("select id,username,name from users where id=$1", [senderId]);
-    await q("insert into updates(bot_id,payload) values($1,$2)", [t.id, JSON.stringify({ message: { message_id: Number(m.id), chat: { id: chat, type: c.type }, from: { id: s.id, first_name: s.name, username: s.username }, text: m.text, date: Math.floor(Date.now() / 1000) } })]);
+    await q("insert into updates(bot_id,payload) values($1,$2)", [t.id, JSON.stringify({ message: { message_id: Number(m.id), chat: { id: chat, type: t.ctype }, from: { id: s.id, first_name: s.name, username: s.username }, text: m.text, date: Math.floor(Date.now() / 1000) } })]);
     await q("insert into receipts(chat_id,user_id,dlv) values($1,$2,$3) on conflict(chat_id,user_id) do update set dlv=greatest(receipts.dlv,$3)", [chat, t.id, m.id]);
+    // balasan otomatis bot (perintah bawaan + perintah buatan pemilik)
+    const text = String(m.text || "").trim();
+    if (text.startsWith("/")) {
+      const cmd = text.split(/\s+/)[0].toLowerCase().replace(/@.*$/, "");
+      let custom = {}; try { custom = JSON.parse(t.cmds || "{}"); } catch (e) {}
+      let reply = custom[cmd];
+      if (reply === undefined) {
+        if (cmd === "/start") reply = "Halo! Saya " + t.name + ".";
+        else if (cmd === "/getme") reply = "Bot: " + t.name + " (@" + t.username + ")\nID: " + t.id;
+        else if (cmd === "/help") reply = "Perintah:\n/start\n/getMe\n/help" + Object.keys(custom).map((k) => "\n" + k).join("");
+      }
+      if (reply) await q("insert into messages(chat_id,sender_id,text) values($1,$2,$3)", [chat, t.id, String(reply).slice(0, 2000)]);
+    }
   }
 }
 async function insertMessage(chat, sender, b) {
-  const [m] = await q("insert into messages(chat_id,sender_id,text,media,mtype,reply_to,extra) values($1,$2,$3,$4,$5,$6,$7) returning *", [chat, sender, String(b.text || "").slice(0, 4000), b.media || null, b.mtype || null, b.reply_to || null, b.extra ? String(b.extra).slice(0, 500) : null]);
-  const [su] = await q("select name from users where id=$1", [sender]);
-  m.sender_name = su.name;
+  const [m] = await q(`with m as (insert into messages(chat_id,sender_id,text,media,mtype,reply_to,extra) values($1,$2,$3,$4,$5,$6,$7) returning *)
+    select m.*, u.name as sender_name from m join users u on u.id=m.sender_id`,
+    [chat, sender, String(b.text || "").slice(0, 4000), b.media || null, b.mtype || null, b.reply_to || null, b.extra ? String(b.extra).slice(0, 500) : null]);
   await deliver(chat, m, sender);
   return { ...m, id: Number(m.id), reply_to: m.reply_to ? Number(m.reply_to) : null };
 }
 app.post("/api/messages", auth, wrap(async (req, res) => {
   const b = req.body || {}, chat = Number(b.chat_id);
-  if (!(await isMember(chat, req.uid))) return res.sendStatus(403);
-  const [c] = await q("select * from chats where id=$1", [chat]);
+  const [c] = await q("select c.type,c.owner_id from members mb join chats c on c.id=mb.chat_id where mb.chat_id=$1 and mb.user_id=$2", [chat, req.uid]);
+  if (!c) return res.sendStatus(403);
   if (c.type === "channel" && c.owner_id !== req.uid) return res.status(403).json({ error: "Hanya pemilik yang bisa posting di saluran" });
   if (!String(b.text || "").trim() && !b.media) return res.status(400).json({ error: "Pesan kosong" });
   res.json(await insertMessage(chat, req.uid, b));
@@ -262,7 +283,7 @@ app.post("/api/themes", auth, wrap(async (req, res) => {
 }));
 
 // ---------- bot ----------
-app.get("/api/bots", auth, wrap(async (req, res) => res.json(await q("select id,username,name,bot_token as token from users where owner_id=$1 and is_bot=true", [req.uid]))));
+app.get("/api/bots", auth, wrap(async (req, res) => res.json(await q("select id,username,name,bot_token as token,cmds from users where owner_id=$1 and is_bot=true", [req.uid]))));
 app.post("/api/bots", auth, wrap(async (req, res) => {
   const { name, username } = req.body || {};
   if (!/^[a-z0-9_]{4,24}$/i.test(username || "") || !(name || "").trim()) return res.status(400).json({ error: "Nama dan username (4-24 huruf/angka/_) wajib" });
@@ -272,6 +293,16 @@ app.post("/api/bots", auth, wrap(async (req, res) => {
     await q("update users set bot_token=$2 where id=$1", [u.id, token]);
     res.json({ id: u.id, username: u.username, name: u.name, token });
   } catch (e) { res.status(409).json({ error: "Username sudah dipakai" }); }
+}));
+app.post("/api/bots/:id/cmds", auth, wrap(async (req, res) => {
+  const cmds = req.body && typeof req.body.cmds === "object" ? req.body.cmds : {};
+  const clean = {};
+  for (const k of Object.keys(cmds).slice(0, 40)) {
+    const key = String(k).trim().toLowerCase();
+    if (/^\/[a-z0-9_]{1,32}$/.test(key)) clean[key] = String(cmds[k]).slice(0, 2000);
+  }
+  await q("update users set cmds=$3 where id=$1 and owner_id=$2 and is_bot=true", [req.params.id, req.uid, JSON.stringify(clean)]);
+  res.json({ ok: true, cmds: clean });
 }));
 // API bot ala Telegram: /bot<TOKEN>/getMe | getUpdates | sendMessage
 app.all(/^\/bot([^/]+)\/(\w+)$/, express.json(), wrap(async (req, res) => {
@@ -326,10 +357,11 @@ app.post("/api/i18n", auth, wrap(async (req, res) => {
 
 // ---------- tandai terkirim (dipanggil saat aplikasi penerima aktif) ----------
 async function markDelivered(uid) {
-  for (const c of await q("select chat_id from members where user_id=$1", [uid])) {
-    const [r] = await q("select max(id) m from messages where chat_id=$1 and sender_id<>$2 and sender_id not in (select blocked_id from blocks where user_id=$2)", [c.chat_id, uid]);
-    if (r && r.m) await q("insert into receipts(chat_id,user_id,dlv) values($1,$2,$3) on conflict(chat_id,user_id) do update set dlv=greatest(receipts.dlv,$3)", [c.chat_id, uid, r.m]);
-  }
+  await q(`insert into receipts(chat_id,user_id,dlv)
+    select m.chat_id, $1, max(m.id) from messages m join members mb on mb.chat_id=m.chat_id and mb.user_id=$1
+    where m.sender_id<>$1 and m.sender_id not in (select blocked_id from blocks where user_id=$1)
+    group by m.chat_id
+    on conflict(chat_id,user_id) do update set dlv=greatest(receipts.dlv, excluded.dlv)`, [uid]);
 }
 
 module.exports = app;
